@@ -5,6 +5,34 @@ let currentReportData = null;
 let coverageChartInstance = null;
 const apiBase = '/api';
 
+// Security helpers: HTML escaping, CSS token sanitization, URL validation
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeCssToken(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+}
+
+function sanitizeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch (_) {
+    // Invalid URL
+  }
+  return null;
+}
+
 // DOM Elements
 const reportsList = document.getElementById('reportsList');
 const reportTitle = document.getElementById('reportTitle');
@@ -163,10 +191,10 @@ function renderReportsList() {
     card.className = `report-item ${activeClass}`;
     card.setAttribute('data-id', report.id);
     card.innerHTML = `
-      <div class="report-item-title">${report.title}</div>
+      <div class="report-item-title">${escapeHtml(report.title)}</div>
       <div class="report-item-meta">
-        <span><i class="fa-solid fa-file-invoice"></i> ${report.totalEvidence}</span>
-        <span><i class="fa-regular fa-clock"></i> ${dateText}</span>
+        <span><i class="fa-solid fa-file-invoice"></i> ${escapeHtml(report.totalEvidence)}</span>
+        <span><i class="fa-regular fa-clock"></i> ${escapeHtml(dateText)}</span>
       </div>
     `;
 
@@ -187,12 +215,16 @@ async function loadReportDetails(reportId) {
     welcomeScreen.style.display = 'none';
     dashboardView.style.display = 'block';
 
-    const response = await fetch(`${apiBase}/reports/${reportId}`);
+    const encodedId = encodeURIComponent(reportId);
+    const response = await fetch(`${apiBase}/reports/${encodedId}`);
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
     const report = await response.json();
     
     let ratings = {};
     try {
-      const ratingsResponse = await fetch(`${apiBase}/reports/${reportId}/ratings`);
+      const ratingsResponse = await fetch(`${apiBase}/reports/${encodedId}/ratings`);
       if (ratingsResponse.ok) {
         ratings = await ratingsResponse.json();
       }
@@ -205,7 +237,9 @@ async function loadReportDetails(reportId) {
 
     // Render header details
     reportTitle.textContent = report.title;
-    reportMeta.innerHTML = `<i class="fa-solid fa-calendar-days"></i> ${report.dateRange || 'Last 30 Days'} &nbsp;&nbsp; <i class="fa-solid fa-layer-group"></i> Sources: ${report.sourcesList.join(', ')}`;
+    const safeDateRange = escapeHtml(report.dateRange || 'Last 30 Days');
+    const safeSources = escapeHtml((report.sourcesList || []).join(', '));
+    reportMeta.innerHTML = `<i class="fa-solid fa-calendar-days"></i> ${safeDateRange} &nbsp;&nbsp; <i class="fa-solid fa-layer-group"></i> Sources: ${safeSources}`;
 
     // Populate KPIs
     kpiTotal.textContent = report.clusters.reduce((acc, c) => acc + c.items.length, 0) + (report.webResults?.length || 0);
@@ -291,14 +325,14 @@ function renderClusters() {
     card.innerHTML = `
       <div class="cluster-header">
         <div class="cluster-title-area">
-          <h3>${c.title}</h3>
+          <h3>${escapeHtml(c.title)}</h3>
           <div class="cluster-meta-row">
             <span class="cluster-meta-tag"><i class="fa-solid fa-list-check"></i> ${c.items.length} items</span>
-            <span class="cluster-meta-tag"><i class="fa-solid fa-network-wired"></i> ${sourceTypes}</span>
+            <span class="cluster-meta-tag"><i class="fa-solid fa-network-wired"></i> ${escapeHtml(sourceTypes)}</span>
             <span class="cluster-meta-tag rating-meta-tag"></span>
           </div>
         </div>
-        <div class="cluster-score">Score ${scoreVal}</div>
+        <div class="cluster-score">Score ${escapeHtml(scoreVal)}</div>
       </div>
       <div class="cluster-items-list">
         <!-- populated below -->
@@ -322,13 +356,13 @@ function renderClusters() {
 
     const itemsList = card.querySelector('.cluster-items-list');
     c.items.forEach(item => {
-      const sourceClass = `source-${item.source.toLowerCase()}`;
+      const sourceClass = `source-${sanitizeCssToken(item.source)}`;
       
       // Look up if this individual item is rated
       const itemRating = currentReportData.ratings?.[item.url] || 0;
       let ratingIndicator = '';
       if (itemRating > 0) {
-        ratingIndicator = `<span class="item-rating-indicator"><i class="fa-solid fa-star"></i> ${itemRating}</span>`;
+        ratingIndicator = `<span class="item-rating-indicator"><i class="fa-solid fa-star"></i> ${escapeHtml(itemRating)}</span>`;
       }
 
       const row = document.createElement('div');
@@ -336,15 +370,15 @@ function renderClusters() {
       row.innerHTML = `
         <div class="item-header">
           <div class="item-source">
-            <span class="source-badge ${sourceClass}">${item.source}</span>
-            <span class="item-title">${item.title}</span>
+            <span class="source-badge ${sourceClass}">${escapeHtml(item.source)}</span>
+            <span class="item-title">${escapeHtml(item.title)}</span>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             ${ratingIndicator}
-            <span class="item-date">${item.date || ''}</span>
+            <span class="item-date">${escapeHtml(item.date || '')}</span>
           </div>
         </div>
-        ${item.evidence[0] ? `<p class="item-snippet">${item.evidence[0]}</p>` : ''}
+        ${item.evidence[0] ? `<p class="item-snippet">${escapeHtml(item.evidence[0])}</p>` : ''}
       `;
 
       row.addEventListener('click', (e) => {
@@ -376,10 +410,10 @@ function renderWebSupplements() {
     item.className = 'web-item';
     item.innerHTML = `
       <div class="web-header">
-        <div class="web-publisher"><i class="fa-solid fa-globe"></i> ${res.publisher}</div>
-        <div class="web-domain">${res.domain}</div>
+        <div class="web-publisher"><i class="fa-solid fa-globe"></i> ${escapeHtml(res.publisher)}</div>
+        <div class="web-domain">${escapeHtml(res.domain)}</div>
       </div>
-      <p class="web-excerpt">${res.excerpt}</p>
+      <p class="web-excerpt">${escapeHtml(res.excerpt)}</p>
     `;
     webList.appendChild(item);
   });
@@ -401,8 +435,8 @@ function renderEntities() {
     const card = document.createElement('div');
     card.className = 'entity-card';
     card.innerHTML = `
-      <h3>${entity.name}</h3>
-      <p>${entity.details}</p>
+      <h3>${escapeHtml(entity.name)}</h3>
+      <p>${escapeHtml(entity.details)}</p>
     `;
     entitiesGrid.appendChild(card);
   });
@@ -419,8 +453,8 @@ function renderCoverageAndStats() {
     const row = document.createElement('div');
     row.className = 'metric-row';
     row.innerHTML = `
-      <span class="metric-name">${k}</span>
-      <span class="metric-value">${currentReportData.stats[k]}</span>
+      <span class="metric-name">${escapeHtml(k)}</span>
+      <span class="metric-value">${escapeHtml(currentReportData.stats[k])}</span>
     `;
     metricsList.appendChild(row);
   });
@@ -453,9 +487,9 @@ function renderCoverageAndStats() {
     row.className = 'coverage-item';
     row.innerHTML = `
       <span class="coverage-name">
-        <span style="color: ${mapping.color};"><i class="${mapping.icon}"></i></span> ${mapping.label}
+        <span style="color: ${mapping.color};"><i class="${mapping.icon}"></i></span> ${escapeHtml(mapping.label)}
       </span>
-      <span class="coverage-value">${currentReportData.sourceCoverage[k]}</span>
+      <span class="coverage-value">${escapeHtml(currentReportData.sourceCoverage[k])}</span>
     `;
     coverageList.appendChild(row);
   });
@@ -500,7 +534,7 @@ function renderCoverageAndStats() {
 function openDetailModal(item) {
   modalTitle.textContent = item.title;
   modalBadge.textContent = item.source;
-  modalBadge.className = `modal-source-badge source-${item.source.toLowerCase()}`;
+  modalBadge.className = `modal-source-badge source-${sanitizeCssToken(item.source)}`;
   modalDate.textContent = item.date || 'No Date';
   modalSourceDetail.textContent = item.sourceDetail || '';
   
@@ -533,10 +567,10 @@ function openDetailModal(item) {
       commentItem.className = 'comment-item';
       commentItem.innerHTML = `
         <div class="comment-user-row">
-          <span class="comment-user">${c.user}</span>
-          <span class="comment-votes">${c.votes}</span>
+          <span class="comment-user">${escapeHtml(c.user)}</span>
+          <span class="comment-votes">${escapeHtml(c.votes)}</span>
         </div>
-        <p class="comment-text">${c.text}</p>
+        <p class="comment-text">${escapeHtml(c.text)}</p>
       `;
       modalComments.appendChild(commentItem);
     });
@@ -559,11 +593,13 @@ function openDetailModal(item) {
   }
 
   // Link
-  if (item.url) {
+  const safeUrl = sanitizeUrl(item.url);
+  if (safeUrl) {
     modalLink.style.display = 'inline-flex';
-    modalLink.href = item.url;
+    modalLink.href = safeUrl;
   } else {
     modalLink.style.display = 'none';
+    modalLink.href = '#';
   }
 
   detailModal.style.display = 'flex';
@@ -627,14 +663,16 @@ function renderStars(currentRating, onRateCallback) {
 
 // --- Submit rating ---
 async function submitRating(targetId, rating) {
+  if (!currentReportId) return;
   try {
-    const response = await fetch(`${apiBase}/reports/${currentReportId}/rate`, {
+    const response = await fetch(`${apiBase}/reports/${encodeURIComponent(currentReportId)}/rate`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ targetId, rating })
     });
+    if (!response.ok) return;
     
     const result = await response.json();
     if (result.success) {
@@ -673,9 +711,51 @@ function setupResearchModal() {
   const researchStatusBadge = document.getElementById('researchStatusBadge');
   const researchSubmitBtn = document.getElementById('researchSubmitBtn');
   
+  const ResearchModalState = Object.freeze({
+    IDLE: 'IDLE',
+    SUBMITTING: 'SUBMITTING',
+    POLLING: 'POLLING',
+    COMPLETED: 'COMPLETED',
+    FAILED: 'FAILED',
+  });
+
+  const MODAL_TRANSITIONS = Object.freeze({
+    [ResearchModalState.IDLE]: Object.freeze([ResearchModalState.SUBMITTING]),
+    [ResearchModalState.SUBMITTING]: Object.freeze([ResearchModalState.POLLING, ResearchModalState.FAILED, ResearchModalState.IDLE]),
+    [ResearchModalState.POLLING]: Object.freeze([ResearchModalState.COMPLETED, ResearchModalState.FAILED, ResearchModalState.IDLE]),
+    [ResearchModalState.COMPLETED]: Object.freeze([ResearchModalState.IDLE]),
+    [ResearchModalState.FAILED]: Object.freeze([ResearchModalState.SUBMITTING, ResearchModalState.IDLE]),
+  });
+
+  const MAX_POLL_ERRORS = 10;
+  let modalState = ResearchModalState.IDLE;
   let pollingInterval = null;
+  let closeTimer = null;
+
+  const stopPolling = () => {
+    if (pollingInterval) {
+      clearInterval(pollingInterval);
+      pollingInterval = null;
+    }
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  };
+
+  const transitionModalState = (nextState) => {
+    if (modalState === nextState) return true;
+    const allowed = MODAL_TRANSITIONS[modalState] || [];
+    if (!allowed.includes(nextState)) {
+      return false;
+    }
+    modalState = nextState;
+    return true;
+  };
 
   const openResearchModal = () => {
+    stopPolling();
+    modalState = ResearchModalState.IDLE;
     researchModal.style.display = 'flex';
     researchForm.reset();
     researchConsoleSection.style.display = 'none';
@@ -693,10 +773,8 @@ function setupResearchModal() {
 
   // Close modal helper
   const closeResearchModal = () => {
-    if (pollingInterval) {
-      clearInterval(pollingInterval);
-      pollingInterval = null;
-    }
+    stopPolling();
+    modalState = ResearchModalState.IDLE;
     researchModal.style.display = 'none';
   };
 
@@ -712,7 +790,9 @@ function setupResearchModal() {
     
     const topic = researchTopic.value;
     if (!topic.trim()) return;
+    if (!transitionModalState(ResearchModalState.SUBMITTING)) return;
 
+    stopPolling();
     researchSubmitBtn.disabled = true;
     researchSubmitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Researching...';
     researchConsoleSection.style.display = 'block';
@@ -744,23 +824,35 @@ function setupResearchModal() {
         throw new Error(data.error || 'Failed to start research');
       }
 
+      if (!transitionModalState(ResearchModalState.POLLING)) {
+        return;
+      }
+
       researchConsole.textContent += `[Server] Research job #${data.jobId} started successfully.\n\n`;
       
+      let consecutiveErrors = 0;
+
       // Start polling
       pollingInterval = setInterval(async () => {
+        if (modalState !== ResearchModalState.POLLING) {
+          stopPolling();
+          return;
+        }
         try {
-          const jobResponse = await fetch(`${apiBase}/jobs/${data.jobId}`);
+          const jobResponse = await fetch(`${apiBase}/jobs/${encodeURIComponent(data.jobId)}`);
           if (!jobResponse.ok) {
-            throw new Error('Failed to fetch job details');
+            throw new Error(`Failed to fetch job details (HTTP ${jobResponse.status})`);
           }
           
+          consecutiveErrors = 0;
           const job = await jobResponse.json();
           researchConsole.textContent = job.logs || 'No log output yet...';
           researchConsole.scrollTop = researchConsole.scrollHeight;
 
-          if (job.status === 'completed') {
-            clearInterval(pollingInterval);
-            pollingInterval = null;
+          const status = String(job.status || '').toUpperCase();
+          if (status === 'COMPLETED') {
+            stopPolling();
+            transitionModalState(ResearchModalState.COMPLETED);
             
             researchStatusBadge.textContent = 'COMPLETED';
             researchStatusBadge.style.backgroundColor = 'var(--accent-green)';
@@ -776,13 +868,13 @@ function setupResearchModal() {
             }
             
             // Close modal after a short delay
-            setTimeout(() => {
+            closeTimer = setTimeout(() => {
               closeResearchModal();
             }, 2000);
             
-          } else if (job.status === 'failed') {
-            clearInterval(pollingInterval);
-            pollingInterval = null;
+          } else if (status === 'FAILED') {
+            stopPolling();
+            transitionModalState(ResearchModalState.FAILED);
             
             researchStatusBadge.textContent = 'FAILED';
             researchStatusBadge.style.backgroundColor = '#ef4444';
@@ -793,11 +885,24 @@ function setupResearchModal() {
             researchConsole.scrollTop = researchConsole.scrollHeight;
           }
         } catch (pollError) {
+          consecutiveErrors += 1;
           console.error('Error polling job:', pollError);
+          if (consecutiveErrors >= MAX_POLL_ERRORS) {
+            stopPolling();
+            transitionModalState(ResearchModalState.FAILED);
+            researchStatusBadge.textContent = 'FAILED';
+            researchStatusBadge.style.backgroundColor = '#ef4444';
+            researchSubmitBtn.disabled = false;
+            researchSubmitBtn.innerHTML = '<i class="fa-solid fa-play"></i> Start Research';
+            researchConsole.textContent += '\n\n[Error] Lost connection to server while polling job status.';
+            researchConsole.scrollTop = researchConsole.scrollHeight;
+          }
         }
       }, 1000);
 
     } catch (err) {
+      stopPolling();
+      transitionModalState(ResearchModalState.FAILED);
       console.error('Error starting research:', err);
       researchConsole.textContent += `\n[Error] Could not start research: ${err.message}\n`;
       researchStatusBadge.textContent = 'FAILED';

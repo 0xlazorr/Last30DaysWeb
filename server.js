@@ -1,9 +1,9 @@
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-
 
 // Helper to find the research reports memory directory dynamically
 function findMemoryDir() {
@@ -11,7 +11,7 @@ function findMemoryDir() {
     return path.resolve(process.env.LAST30DAYS_MEMORY_DIR);
   }
 
-  const home = process.env.HOME || '/home/lazorr';
+  const home = process.env.HOME || os.homedir();
   const configPath = path.join(home, '.config/last30days/.env');
   
   if (fs.existsSync(configPath)) {
@@ -41,12 +41,33 @@ function findMemoryDir() {
 }
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
 const MEMORY_DIR = findMemoryDir();
 
+const ALLOWED_ORIGINS = new Set([
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+]);
 
-app.use(cors());
-app.use(express.json());
+app.use(cors({
+  origin(origin, callback) {
+    // Allow same-origin / non-browser requests (no Origin header) and localhost origins
+    if (!origin || ALLOWED_ORIGINS.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+}));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+app.use(express.json({ limit: '100kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Helper to parse a single last30days markdown file into structured JSON
@@ -263,31 +284,37 @@ app.get('/api/reports', (req, res) => {
     }
 
     const files = fs.readdirSync(MEMORY_DIR).filter(file => file.endsWith('.md'));
-    const reportsList = files.map(file => {
-      const filePath = path.join(MEMORY_DIR, file);
-      const content = fs.readFileSync(filePath, 'utf-8');
-      
-      // Simple parse to get basic info
-      let title = file.replace('-raw-v3.md', '').replace('-raw.md', '').replace(/-/g, ' ');
-      title = title.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
-      const titleMatch = content.match(/# last30days v[0-9.]+:?\s*(.*)/);
-      if (titleMatch) {
-        title = titleMatch[1].trim();
+    const reportsList = [];
+    for (const file of files) {
+      try {
+        const filePath = path.join(MEMORY_DIR, file);
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) continue;
+        const content = fs.readFileSync(filePath, 'utf-8');
+
+        // Simple parse to get basic info
+        let title = file.replace('-raw-v3.md', '').replace('-raw.md', '').replace(/-/g, ' ');
+        title = title.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        const titleMatch = content.match(/# last30days v[0-9.]+:?\s*(.*)/);
+        if (titleMatch) {
+          title = titleMatch[1].trim();
+        }
+
+        const statsMatch = content.match(/Total evidence:\s*(.*)/);
+        const totalEvidence = statsMatch ? statsMatch[1].trim() : 'Unknown items';
+
+        reportsList.push({
+          id: file.replace('.md', ''),
+          fileName: file,
+          title,
+          totalEvidence,
+          lastUpdated: stat.mtime
+        });
+      } catch (fileErr) {
+        console.warn(`Skipping unreadable report ${file}:`, fileErr.message);
       }
-
-      const statsMatch = content.match(/Total evidence:\s*(.*)/);
-      const totalEvidence = statsMatch ? statsMatch[1].trim() : 'Unknown items';
-
-      const mtime = fs.statSync(filePath).mtime;
-
-      return {
-        id: file.replace('.md', ''),
-        fileName: file,
-        title,
-        totalEvidence,
-        lastUpdated: mtime
-      };
-    }).sort((a, b) => b.lastUpdated - a.lastUpdated);
+    }
+    reportsList.sort((a, b) => b.lastUpdated - a.lastUpdated);
 
     res.json(reportsList);
   } catch (error) {
@@ -304,44 +331,81 @@ const JobStatus = Object.freeze({
   FAILED: 'FAILED',
 });
 
+const VALID_JOB_TRANSITIONS = Object.freeze({
+  [JobStatus.QUEUED]: Object.freeze([JobStatus.RUNNING, JobStatus.FAILED]),
+  [JobStatus.RUNNING]: Object.freeze([JobStatus.COMPLETED, JobStatus.FAILED]),
+  [JobStatus.COMPLETED]: Object.freeze([]),
+  [JobStatus.FAILED]: Object.freeze([]),
+});
+
+const MAX_LOG_BYTES = 256 * 1024;
+const MAX_STORED_JOBS = 50;
+const MAX_CONCURRENT_JOBS = 2;
+const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+
 class JobFSM {
   constructor(id, topic) {
     this.id = id;
     this.topic = topic;
     this.status = JobStatus.QUEUED;
     this.logs = '';
+    this.logsTruncated = false;
     this.exitCode = null;
     this.startedAt = new Date();
     this.finishedAt = null;
   }
 
-  transitionTo(nextStatus, reason = '') {
-    const validTransitions = {
-      [JobStatus.QUEUED]: [JobStatus.RUNNING, JobStatus.FAILED],
-      [JobStatus.RUNNING]: [JobStatus.COMPLETED, JobStatus.FAILED],
-      [JobStatus.COMPLETED]: [],
-      [JobStatus.FAILED]: [],
-    };
-    if (this.status === nextStatus) return;
-    const allowed = validTransitions[this.status] || [];
-    if (!allowed.includes(nextStatus)) {
-      console.warn(`[Job ${this.id}] Invalid transition from ${this.status} to ${nextStatus} (${reason})`);
+  appendLog(chunk) {
+    if (!chunk || this.logsTruncated) return;
+    const text = String(chunk);
+    if (this.logs.length + text.length > MAX_LOG_BYTES) {
+      const remaining = Math.max(0, MAX_LOG_BYTES - this.logs.length);
+      this.logs += text.slice(0, remaining) + '\n[Server] Log output truncated (max 256KB reached).\n';
+      this.logsTruncated = true;
       return;
     }
-    this.status = nextStatus;
+    this.logs += text;
   }
+
+  transitionTo(nextStatus, reason = '') {
+    if (this.status === nextStatus) return true;
+    const allowed = VALID_JOB_TRANSITIONS[this.status] || [];
+    if (!allowed.includes(nextStatus)) {
+      console.warn(`[Job ${this.id}] Invalid transition from ${this.status} to ${nextStatus} (${reason})`);
+      return false;
+    }
+    this.status = nextStatus;
+    return true;
+  }
+}
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeKey(key) {
+  return typeof key === 'string' && key.length > 0 && key.length <= 512 && !FORBIDDEN_KEYS.has(key);
+}
+
+function isSafeReportId(rawId) {
+  if (typeof rawId !== 'string' || !rawId || rawId.length > 255) return false;
+  if (rawId === '.' || rawId === '..') return false;
+  if (rawId.includes('/') || rawId.includes('\\') || rawId.includes('\0')) return false;
+  return path.basename(rawId) === rawId;
 }
 
 // Endpoint to get a specific report details
 app.get('/api/reports/:id', (req, res) => {
   try {
     const rawId = req.params.id;
-    // Prevent path traversal attacks
-    const safeId = path.basename(rawId);
-    const fileName = safeId.endsWith('.md') ? safeId : `${safeId}.md`;
-    const filePath = path.resolve(path.join(MEMORY_DIR, fileName));
+    if (!isSafeReportId(rawId)) {
+      return res.status(403).json({ error: 'Access denied: Invalid report ID' });
+    }
 
-    if (!filePath.startsWith(path.resolve(MEMORY_DIR))) {
+    const fileName = rawId.endsWith('.md') ? rawId : `${rawId}.md`;
+    const resolvedMemoryDir = fs.existsSync(MEMORY_DIR) ? fs.realpathSync(MEMORY_DIR) : path.resolve(MEMORY_DIR);
+    const filePath = path.resolve(resolvedMemoryDir, fileName);
+
+    const rel = path.relative(resolvedMemoryDir, filePath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
       return res.status(403).json({ error: 'Access denied: Invalid file path' });
     }
 
@@ -349,7 +413,13 @@ app.get('/api/reports/:id', (req, res) => {
       return res.status(404).json({ error: 'Report not found' });
     }
 
-    const parsedData = parseMarkdownReport(filePath, fileName);
+    const realFilePath = fs.realpathSync(filePath);
+    const realRel = path.relative(resolvedMemoryDir, realFilePath);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      return res.status(403).json({ error: 'Access denied: Invalid file path' });
+    }
+
+    const parsedData = parseMarkdownReport(realFilePath, fileName);
     res.json(parsedData);
   } catch (error) {
     console.error('Error fetching report detail:', error);
@@ -363,25 +433,38 @@ const RATINGS_FILE = path.join(__dirname, 'ratings.json');
 function loadRatings() {
   try {
     if (fs.existsSync(RATINGS_FILE)) {
-      return JSON.parse(fs.readFileSync(RATINGS_FILE, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(RATINGS_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return Object.assign(Object.create(null), parsed);
+      }
     }
   } catch (e) {
     console.error('Error loading ratings:', e);
   }
-  return {};
+  return Object.create(null);
 }
 
 function saveRatings(ratings) {
+  const tmpFile = `${RATINGS_FILE}.tmp.${process.pid}`;
   try {
-    fs.writeFileSync(RATINGS_FILE, JSON.stringify(ratings, null, 2), 'utf-8');
+    fs.writeFileSync(tmpFile, JSON.stringify(ratings, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tmpFile, RATINGS_FILE);
   } catch (e) {
     console.error('Error saving ratings:', e);
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch (_) {
+      // ignore cleanup error
+    }
   }
 }
 
 // Endpoint to get all ratings for a report
 app.get('/api/reports/:id/ratings', (req, res) => {
   const reportId = req.params.id;
+  if (!isSafeKey(reportId)) {
+    return res.status(400).json({ error: 'Invalid reportId' });
+  }
   const allRatings = loadRatings();
   res.json(allRatings[reportId] || {});
 });
@@ -389,18 +472,23 @@ app.get('/api/reports/:id/ratings', (req, res) => {
 // Endpoint to rate an item (e.g. cluster or specific url) in a report
 app.post('/api/reports/:id/rate', (req, res) => {
   const reportId = req.params.id;
-  const { targetId, rating } = req.body; // targetId can be a cluster title or item URL
+  const { targetId, rating } = req.body || {};
 
-  if (!targetId || rating === undefined) {
-    return res.status(400).json({ error: 'targetId and rating are required' });
+  if (!isSafeKey(reportId) || !isSafeKey(targetId) || rating === undefined) {
+    return res.status(400).json({ error: 'Valid reportId, targetId, and rating are required' });
+  }
+
+  const numericRating = Number(rating);
+  if (!Number.isInteger(numericRating) || numericRating < 0 || numericRating > 5) {
+    return res.status(400).json({ error: 'rating must be an integer between 0 and 5' });
   }
 
   const allRatings = loadRatings();
-  if (!allRatings[reportId]) {
-    allRatings[reportId] = {};
+  if (!Object.prototype.hasOwnProperty.call(allRatings, reportId) || typeof allRatings[reportId] !== 'object') {
+    allRatings[reportId] = Object.create(null);
   }
 
-  allRatings[reportId][targetId] = Number(rating);
+  allRatings[reportId][targetId] = numericRating;
   saveRatings(allRatings);
 
   res.json({ success: true, ratings: allRatings[reportId] });
@@ -413,8 +501,8 @@ function findScriptPath() {
     const candidate = path.join(process.env.LAST30DAYS_SKILL_DIR, 'scripts/last30days.py');
     if (fs.existsSync(candidate)) return candidate;
   }
-  
-  const home = process.env.HOME || '/home/lazorr';
+
+  const home = process.env.HOME || os.homedir();
   
   const commonPaths = [
     path.join(__dirname, 'last30days-skill/skills/last30days/scripts/last30days.py'),
@@ -471,64 +559,131 @@ function findPythonPath(scriptPath) {
   return 'python3';
 }
 
-const activeJobs = {};
+const activeJobs = new Map();
+const runningProcesses = new Map();
 let jobCounter = 0;
+
+function pruneCompletedJobs() {
+  if (activeJobs.size <= MAX_STORED_JOBS) return;
+  for (const [id, job] of activeJobs.entries()) {
+    if (activeJobs.size <= MAX_STORED_JOBS) break;
+    if (job.status === JobStatus.COMPLETED || job.status === JobStatus.FAILED) {
+      activeJobs.delete(id);
+    }
+  }
+}
+
+function sanitizeCliValue(val, fieldName, maxLen = 200) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val !== 'string') {
+    throw new Error(`${fieldName} must be a string`);
+  }
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > maxLen) {
+    throw new Error(`${fieldName} exceeds maximum length of ${maxLen}`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`${fieldName} contains invalid control characters`);
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error(`${fieldName} cannot start with '-'`);
+  }
+  return trimmed;
+}
 
 // Endpoint to run a new research task
 app.post('/api/run', (req, res) => {
   try {
-    const { topic, quick, deep, mock, subreddits, xHandle, githubUser, githubRepo, search } = req.body;
-    
-    if (!topic || !topic.trim()) {
-      return res.status(400).json({ error: 'Research topic is required' });
+    const { topic, quick, deep, mock, subreddits, xHandle, githubUser, githubRepo, search } = req.body || {};
+
+    let cleanTopic;
+    let cleanSubreddits;
+    let cleanXHandle;
+    let cleanGithubUser;
+    let cleanGithubRepo;
+    let cleanSearch;
+
+    try {
+      cleanTopic = sanitizeCliValue(topic, 'topic', 200);
+      if (!cleanTopic) {
+        return res.status(400).json({ error: 'Research topic is required' });
+      }
+      cleanSubreddits = sanitizeCliValue(subreddits, 'subreddits', 200);
+      cleanXHandle = sanitizeCliValue(xHandle, 'xHandle', 100);
+      cleanGithubUser = sanitizeCliValue(githubUser, 'githubUser', 100);
+      cleanGithubRepo = sanitizeCliValue(githubRepo, 'githubRepo', 300);
+      cleanSearch = sanitizeCliValue(search, 'search', 200);
+    } catch (validationErr) {
+      return res.status(400).json({ error: validationErr.message });
     }
 
-    const jobId = ++jobCounter;
+    if (runningProcesses.size >= MAX_CONCURRENT_JOBS) {
+      return res.status(429).json({ error: 'Maximum concurrent research jobs reached. Please wait for an active job to finish.' });
+    }
+
     const scriptPath = findScriptPath();
 
     if (!fs.existsSync(scriptPath)) {
-      return res.status(500).json({ error: `last30days script not found at ${scriptPath}` });
+      console.error(`last30days script not found at ${scriptPath}`);
+      return res.status(500).json({ error: 'Research engine script is not installed or configured on the server' });
     }
 
+    const jobId = ++jobCounter;
 
     // Build arguments
-    const args = [topic.trim(), '--save-dir', MEMORY_DIR, '--emit', 'compact'];
-    if (quick) args.push('--quick');
-    if (deep) args.push('--deep');
-    if (mock) args.push('--mock');
-    if (subreddits && subreddits.trim()) args.push('--subreddits', subreddits.trim());
-    if (xHandle && xHandle.trim()) args.push('--x-handle', xHandle.trim());
-    if (githubUser && githubUser.trim()) args.push('--github-user', githubUser.trim());
-    if (githubRepo && githubRepo.trim()) args.push('--github-repo', githubRepo.trim());
-    if (search && search.trim()) args.push('--search', search.trim());
+    const args = [cleanTopic, '--save-dir', MEMORY_DIR, '--emit', 'compact'];
+    if (Boolean(quick)) args.push('--quick');
+    if (Boolean(deep)) args.push('--deep');
+    if (Boolean(mock)) args.push('--mock');
+    if (cleanSubreddits) args.push('--subreddits', cleanSubreddits);
+    if (cleanXHandle) args.push('--x-handle', cleanXHandle);
+    if (cleanGithubUser) args.push('--github-user', cleanGithubUser);
+    if (cleanGithubRepo) args.push('--github-repo', cleanGithubRepo);
+    if (cleanSearch) args.push('--search', cleanSearch);
 
     const pythonExecutable = findPythonPath(scriptPath);
-    console.log(`[Job ${jobId}] Spawning: ${pythonExecutable} ${scriptPath} ${args.map(a => `"${a}"`).join(' ')}`);
+    console.log(`[Job ${jobId}] Spawning research job for topic: ${cleanTopic}`);
 
     const child = spawn(pythonExecutable, [scriptPath, ...args], {
       env: { ...process.env, PYTHONUNBUFFERED: '1' }
     });
 
-    const job = new JobFSM(jobId, topic.trim());
+    const job = new JobFSM(jobId, cleanTopic);
     job.transitionTo(JobStatus.RUNNING, 'Process spawned');
-    activeJobs[jobId] = job;
+    activeJobs.set(String(jobId), job);
+    runningProcesses.set(String(jobId), child);
+    pruneCompletedJobs();
+
+    const timeoutTimer = setTimeout(() => {
+      if (job.status === JobStatus.RUNNING) {
+        job.appendLog('\n[Server Error] Research job timed out and was terminated.\n');
+        job.transitionTo(JobStatus.FAILED, 'Process timeout');
+        job.finishedAt = new Date();
+        child.kill('SIGTERM');
+      }
+    }, JOB_TIMEOUT_MS);
 
     child.stdout.on('data', (data) => {
-      job.logs += data.toString();
+      job.appendLog(data.toString());
     });
 
     child.stderr.on('data', (data) => {
-      job.logs += data.toString();
+      job.appendLog(data.toString());
     });
 
     child.on('error', (err) => {
+      clearTimeout(timeoutTimer);
+      runningProcesses.delete(String(jobId));
       console.error(`[Job ${jobId}] Process error:`, err);
       job.transitionTo(JobStatus.FAILED, err.message);
-      job.logs += `\n[Server Error] Failed to start process: ${err.message}\n`;
+      job.appendLog(`\n[Server Error] Failed to start process: ${err.message}\n`);
       job.finishedAt = new Date();
     });
 
     child.on('close', (code) => {
+      clearTimeout(timeoutTimer);
+      runningProcesses.delete(String(jobId));
       const finalStatus = code === 0 ? JobStatus.COMPLETED : JobStatus.FAILED;
       job.transitionTo(finalStatus, `Exit code ${code}`);
       job.exitCode = code;
@@ -545,14 +700,32 @@ app.post('/api/run', (req, res) => {
 
 // Endpoint to check job status and retrieve logs
 app.get('/api/jobs/:id', (req, res) => {
-  const job = activeJobs[req.params.id];
+  const job = activeJobs.get(String(req.params.id));
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
   res.json(job);
 });
 
-app.listen(PORT, () => {
-  console.log(`Last30Days Web Dashboard running on http://localhost:${PORT}`);
+const server = app.listen(PORT, HOST, () => {
+  console.log(`Last30Days Web Dashboard running on http://${HOST}:${PORT}`);
 });
+
+function shutdown(signal) {
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  for (const [id, child] of runningProcesses.entries()) {
+    try {
+      child.kill('SIGTERM');
+    } catch (_) {
+      // ignore
+    }
+    runningProcesses.delete(id);
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
